@@ -5,7 +5,9 @@
     made-up resources, so no Azure sign-in is used and no real tenant is read.
     Price lookups are real calls to the public Azure Retail Prices API.
 
-    Run:  powershell -NoProfile -File tests\Test-Scan.ps1
+    Run it in both Windows PowerShell 5.1 and PowerShell 7 (the version in Azure Cloud Shell):
+      powershell -NoProfile -File tests\Test-Scan.ps1
+      pwsh -NoProfile -File tests\Test-Scan.ps1
 #>
 $ErrorActionPreference = 'Stop'
 $scan = Join-Path (Split-Path $PSScriptRoot -Parent) 'Invoke-AzureSavingsScan.ps1'

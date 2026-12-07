@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 1.0.4
+.VERSION 1.0.5
 
 .GUID 465f32b9-3a05-4d31-a669-0c7dedc48542
 
@@ -17,6 +17,7 @@
 .PROJECTURI https://github.com/TanishqBansal2645/azure-savings-scan
 
 .RELEASENOTES
+1.0.5 - Runs every check in PowerShell 7 (Azure Cloud Shell): the Hybrid Benefit, stopped VM and empty plan checks no longer stop on the read-only IsWindows and IsLinux variables. In Cloud Shell the report shows the signed-in account, not the shell's managed identity.
 1.0.4 - In Azure Cloud Shell the HTML report downloads to your computer by itself. On a desktop it opens in your browser. The end of the run says how to download the report again. -NoOpen turns this off.
 1.0.3 - Names that start with = + - or @ get a leading apostrophe in the CSV, so a spreadsheet does not run them as formulas.
 1.0.2 - A plan is listed as empty only if no web app or function app points to it. Resource Graph can report 0 sites for a plan that has an app.
@@ -100,7 +101,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
-$ScanVersion   = '1.0.4'
+$ScanVersion   = '1.0.5'
 $HoursPerMonth = 730
 $Currency      = $Currency.ToUpperInvariant()
 $Invariant     = [System.Globalization.CultureInfo]::InvariantCulture
@@ -206,13 +207,14 @@ function Get-RetailPrice {
 }
 
 function Get-VmMonthlyPrice {
-    param([string] $Size, [string] $Region, [bool] $IsWindows)
+    # $WindowsOs, not $IsWindows: PowerShell 7 has a read-only automatic variable $IsWindows.
+    param([string] $Size, [string] $Region, [bool] $WindowsOs)
     if (-not $Size -or -not $Region) { return $null }
     $filter = "serviceName eq 'Virtual Machines' and armRegionName eq '$Region' and armSkuName eq '$Size' and priceType eq 'Consumption'"
     $items  = @(Get-RetailPrice -Filter $filter) | Where-Object {
         $_.unitOfMeasure -eq '1 Hour' -and $_.skuName -notmatch 'Spot|Low Priority' -and [double]$_.retailPrice -gt 0
     }
-    if ($IsWindows) { $items = @($items | Where-Object { $_.productName -match 'Windows' }) }
+    if ($WindowsOs) { $items = @($items | Where-Object { $_.productName -match 'Windows' }) }
     else            { $items = @($items | Where-Object { $_.productName -notmatch 'Windows|Cloud Services' }) }
     $best = $items | Sort-Object { [double]$_.retailPrice } | Select-Object -First 1
     if ($best) { return [math]::Round([double]$best.retailPrice * $HoursPerMonth, 2) }
@@ -265,14 +267,15 @@ function Get-PublicIpMonthlyPrice {
 }
 
 function Get-AppServicePlanMonthlyPrice {
-    param([string] $Sku, [string] $Region, [bool] $IsLinux, [int] $Workers)
+    # $LinuxOs, not $IsLinux: PowerShell 7 has a read-only automatic variable $IsLinux.
+    param([string] $Sku, [string] $Region, [bool] $LinuxOs, [int] $Workers)
     if (-not $Sku) { return $null }
     # Resource Graph says "P1v3"; the price list says "P1 v3" for some tiers and "P0v3" for others.
     $candidates = @($Sku, ($Sku -replace '^([A-Za-z]+\d+)(v\d+)$', '$1 $2')) | Select-Object -Unique
     foreach ($candidate in $candidates) {
         $filter = "serviceName eq 'Azure App Service' and armRegionName eq '$Region' and skuName eq '$candidate' and priceType eq 'Consumption'"
         $items  = @(Get-RetailPrice -Filter $filter) | Where-Object { $_.unitOfMeasure -eq '1 Hour' -and [double]$_.retailPrice -gt 0 }
-        if ($IsLinux) { $items = @($items | Where-Object { $_.productName -match 'Linux' }) }
+        if ($LinuxOs) { $items = @($items | Where-Object { $_.productName -match 'Linux' }) }
         else          { $items = @($items | Where-Object { $_.productName -notmatch 'Linux' }) }
         $best = $items | Sort-Object { [double]$_.retailPrice } | Select-Object -First 1
         if ($best) {
@@ -358,7 +361,16 @@ if (-not $context) {
     return
 }
 
-Write-Host ('Signed in as : ' + $context.Account.Id)
+# In Azure Cloud Shell the Az context account is the shell's managed identity (MSI@<port>);
+# the Azure CLI there knows the person who is signed in.
+$signedInAs = [string]$context.Account.Id
+if ($signedInAs -match '^MSI@' -and (Get-Command az -ErrorAction SilentlyContinue)) {
+    try {
+        $azUser = & az account show --query 'user.name' -o tsv 2>$null
+        if ($LASTEXITCODE -eq 0 -and $azUser) { $signedInAs = ([string]$azUser).Trim() }
+    } catch { }
+}
+Write-Host ('Signed in as : ' + $signedInAs)
 Write-Host ('Tenant       : ' + $context.Tenant.Id)
 if ($SubscriptionId) { Write-Host ('Scope        : ' + ($SubscriptionId -join ', ')) }
 else                 { Write-Host 'Scope        : every subscription this sign-in can read in the tenant' }
@@ -400,8 +412,8 @@ resources
 | project id, name, resourceGroup, subscriptionId, location, vmSize = tostring(properties.hardwareProfile.vmSize), osType = tostring(properties.storageProfile.osDisk.osType)
 "@
     foreach ($row in (Invoke-GraphQuery -Query $query)) {
-        $isWindows = ([string]$row.osType -eq 'Windows')
-        $price     = Get-VmMonthlyPrice -Size ([string]$row.vmSize) -Region ([string]$row.location) -IsWindows $isWindows
+        $windowsOs = ([string]$row.osType -eq 'Windows')
+        $price     = Get-VmMonthlyPrice -Size ([string]$row.vmSize) -Region ([string]$row.location) -WindowsOs $windowsOs
         $detail    = '{0}, {1}, stopped inside the OS so compute is still billed' -f $row.vmSize, $row.osType
         Add-Finding -Category 'VM stopped, not deallocated' -Group 'Total' -Row $row -Detail $detail -MonthlyCost $price
     }
@@ -441,12 +453,12 @@ resources
 "@
     foreach ($row in (Invoke-GraphQuery -Query $query)) {
         # A Linux plan has kind 'linux' and properties.reserved = true.
-        $isLinux = (([string]$row.planKind -match 'linux') -or ($row.reserved -eq $true))
+        $linuxOs = (([string]$row.planKind -match 'linux') -or ($row.reserved -eq $true))
         $workers = 1
         if ($row.workers) { $workers = [int]$row.workers }
-        $price   = Get-AppServicePlanMonthlyPrice -Sku ([string]$row.sku) -Region ([string]$row.location) -IsLinux $isLinux -Workers $workers
+        $price   = Get-AppServicePlanMonthlyPrice -Sku ([string]$row.sku) -Region ([string]$row.location) -LinuxOs $linuxOs -Workers $workers
         $os      = 'Windows'
-        if ($isLinux) { $os = 'Linux' }
+        if ($linuxOs) { $os = 'Linux' }
         $detail  = '{0} ({1}), {2} instance(s), {3}, no apps' -f $row.sku, $row.tier, $workers, $os
         Add-Finding -Category 'Empty App Service plan' -Group 'Total' -Row $row -Detail $detail -MonthlyCost $price
     }
@@ -490,8 +502,8 @@ resources
 | project id, name, resourceGroup, subscriptionId, location, vmSize = tostring(properties.hardwareProfile.vmSize)
 "@
     foreach ($row in (Invoke-GraphQuery -Query $query)) {
-        $windows = Get-VmMonthlyPrice -Size ([string]$row.vmSize) -Region ([string]$row.location) -IsWindows $true
-        $linux   = Get-VmMonthlyPrice -Size ([string]$row.vmSize) -Region ([string]$row.location) -IsWindows $false
+        $windows = Get-VmMonthlyPrice -Size ([string]$row.vmSize) -Region ([string]$row.location) -WindowsOs $true
+        $linux   = Get-VmMonthlyPrice -Size ([string]$row.vmSize) -Region ([string]$row.location) -WindowsOs $false
         $saving  = $null
         if ($null -ne $windows -and $null -ne $linux -and $windows -gt $linux) { $saving = [math]::Round($windows - $linux, 2) }
         $detail  = '{0}, Windows licence billed by Azure. Saves money only if you own Windows Server licences with Software Assurance or a subscription' -f $row.vmSize
@@ -580,6 +592,11 @@ if (-not $NoReport) {
     $csvFile  = Join-Path $OutputPath ('azure-savings-scan-' + $stamp + '.csv')
     $htmlFile = Join-Path $OutputPath ('azure-savings-scan-' + $stamp + '.html')
 
+    # Windows PowerShell 5.1 writes a type line into the CSV unless told not to; PowerShell 7
+    # never does and newer versions warn that the switch is obsolete.
+    $csvTypeInfoOff = @{}
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $csvTypeInfoOff['NoTypeInformation'] = $true }
+
     $script:Findings |
         Select-Object Group, Category,
             @{ Name = 'Name';          Expression = { ConvertTo-SafeCsvText $_.Name } },
@@ -588,7 +605,7 @@ if (-not $NoReport) {
             Location,
             @{ Name = 'Detail';        Expression = { ConvertTo-SafeCsvText $_.Detail } },
             MonthlyCost, ResourceId |
-        Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding UTF8
+        Export-Csv -LiteralPath $csvFile -Encoding UTF8 @csvTypeInfoOff
 
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">')
@@ -609,7 +626,7 @@ if (-not $NoReport) {
     [void]$sb.AppendLine('a{color:#0078d4}')
     [void]$sb.AppendLine('</style></head><body><div class="wrap">')
     [void]$sb.AppendLine('<h1>Azure Savings Scan</h1>')
-    [void]$sb.AppendLine('<div class="meta">Run on ' + (ConvertTo-HtmlText $scanTime) + ' by ' + (ConvertTo-HtmlText $context.Account.Id) + ' - tenant ' + (ConvertTo-HtmlText $context.Tenant.Id) + ' - scan version ' + $ScanVersion + '</div>')
+    [void]$sb.AppendLine('<div class="meta">Run on ' + (ConvertTo-HtmlText $scanTime) + ' by ' + (ConvertTo-HtmlText $signedInAs) +' - tenant ' + (ConvertTo-HtmlText $context.Tenant.Id) + ' - scan version ' + $ScanVersion + '</div>')
     [void]$sb.AppendLine('<div class="total"><div>Estimated waste</div><div class="num">' + (ConvertTo-HtmlText (Format-Money $monthly)) + ' per month</div><div>' + (ConvertTo-HtmlText (Format-Money $yearly)) + ' per year, from ' + $pricedRows.Count + ' resource(s)</div></div>')
     [void]$sb.AppendLine('<div class="note">This is an estimate at pay-as-you-go list prices from the Azure Retail Prices API. Your real bill differs if you have discounts, reservations or savings plans. The scan read your resource list only. It changed nothing.</div>')
 
