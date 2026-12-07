@@ -6,7 +6,7 @@ A free, read-only PowerShell scan that finds Azure resources that cost money and
 - It sends your data nowhere. The report is written to the folder you run it from.
 - It needs the Reader role only.
 - It is one script of 660 lines. Read it before you run it.
-- The checks were run against a live Azure subscription on 6 December 2026: 23 resources across 3 regions, with every price compared to a separate lookup of the Azure Retail Prices API.
+- The checks were run against a live Azure subscription: 23 resources across 3 regions, with every price compared to a separate lookup of the Azure Retail Prices API.
 
 ## Run it in Azure
 
