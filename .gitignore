@@ -1,0 +1,4 @@
+# Reports produced by the scan can hold resource names. Never commit them.
+azure-savings-scan-*.html
+azure-savings-scan-*.csv
+scan.ps1
